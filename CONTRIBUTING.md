@@ -131,7 +131,7 @@ All buttons fire dispatcher signals keyed by `entry_id`. Each sensor listens to 
 | `pill_undone_{entry_id}` | Undo Button | All sensors, inventory | Revert the most recent dose |
 | `pill_adherence_reset_{entry_id}` | Reset Adherence % Button | Adherence sensors only | Clear adherence timestamps without affecting PK or other sensors |
 | `pill_adherence_override_{entry_id}` | Mark Last Adherence Taken Button | Adherence sensors only | Cover the most recent missed dose slot for adherence only |
-| `ax_dose_logger_dose_skipped` (bus) | Skip Dose Button | Overdue + Next Dose sensors | Cover the current missed slot to clear overdue + advance next-dose; does NOT affect PK, inventory, totals, or adherence |
+| `ax_dose_logger_dose_skipped` (bus) | Skip Dose Button | Overdue + Next Dose sensors | Discharge every still-owed slot (`schedule.skip_stamp_times`) to clear overdue + advance next-dose; does NOT affect PK, inventory, totals, or adherence |
 | `pill_add_stock_{entry_id}` | Refill Number | Inventory | Add a refill amount |
 | `concentration_updated_{entry_id}` | Concentration Sensor | Steady State Sensor | Push live drug mass for steady-state recalculation |
 
