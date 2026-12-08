@@ -7,6 +7,14 @@ Verifies the medical-reality contract:
   2. A skip does NOT cover the slot for adherence (stays penalized — the
      patient genuinely did not ingest the dose).
   3. The As Needed guard: skip button is not created for PRN meds.
+  4. A skip pressed AFTER the missed slot's lateness window has closed still
+     discharges that slot (the 2026-12-08 report: the alarm counted up with no
+     way to acknowledge it, because the stamp was the press instant and the
+     greedy assignment discarded it).
+  5. One press discharges the whole backlog — clearing only the newest miss
+     would expose the next-older one and keep the counter running.
+  6. With nothing owed the press still stamps ``now`` (pre-emptive skip), so
+     the pre-existing semantics are preserved.
 
 Uses the real ``compute_slot_assignments`` greedy model from
 ``schedule.py`` so the test exercises production code, not a reimpl.
@@ -27,6 +35,8 @@ from custom_components.ax_dose_logger.schedule import (
     LATENESS_CAPPED,
     LATENESS_UNTIL_NEXT_SLOT,
     compute_slot_assignments,
+    skip_stamp_times,
+    uncovered_slot_times,
 )
 
 
@@ -265,6 +275,151 @@ def dose_history_to_ts(dh):
     return [ts for ts, _ in dh]
 
 
+class _FakeEntry:
+    """Minimal ConfigEntry stand-in — the schedule helpers read only .data/.options."""
+
+    def __init__(self, data=None, options=None):
+        self.data = data or {}
+        self.options = options or {}
+
+
+def _tod_entry() -> _FakeEntry:
+    return _FakeEntry({"tracking_type": "time_of_day", "dose_times": ["13:00", "21:00"]})
+
+
+def _apply_skip(entry, doses, skips, now):
+    """Mirror coordinator.async_skip_dose through the real production helper.
+
+    Returns (stamps, merged_timestamps). The coordinator appends ``stamps`` to
+    ``skipped_slots`` and the overdue/next-dose sensors then read the merged
+    list, which is exactly what this reproduces.
+    """
+    stamps = skip_stamp_times(entry, list(doses) + list(skips), now)
+    return stamps, list(doses) + list(skips) + stamps
+
+
+def test_skip_after_lateness_window_closed_clears_overdue():
+    """The 2026-12-08 report: press Skip long after the missed slot's window shut.
+
+    13:00 + 21:00 schedule. Aug 7 13:00 was missed; everything else taken. The
+    press happens on Aug 8 at 13:30, i.e. 16 h after that slot's lateness window
+    closed at Aug 7 21:00. A stamp at the press instant lands in Aug 8 13:00's
+    window, which the real dose already owns, so the greedy assignment discards
+    it and the alarm keeps counting. Stamping the owed slot clears it.
+    """
+    entry = _tod_entry()
+    now = _dt(13, 30)  # Aug 8 13:30
+    doses = [
+        _dt(13, 5, day_offset=-2),  # Aug 6 13:00 taken
+        _dt(21, 5, day_offset=-2),  # Aug 6 21:00 taken
+        _dt(21, 5, day_offset=-1),  # Aug 7 21:00 taken
+        _dt(13, 5),  # Aug 8 13:00 taken (today, back on schedule)
+    ]
+    missed = _dt(13, 0, day_offset=-1)  # Aug 7 13:00
+
+    assert _overdue_anchor([(13, 0), (21, 0)], doses, now) == missed, "precondition: Aug 7 13:00 is the anchor"
+
+    # Legacy behaviour (stamp at the press instant) — documents the defect.
+    legacy_merged = [*doses, now]
+    assert _overdue_anchor([(13, 0), (21, 0)], legacy_merged, now) == missed, (
+        "legacy stamp at 'now' must NOT clear a closed-window miss (this is the bug being fixed)"
+    )
+
+    stamps, merged = _apply_skip(entry, doses, [], now)
+    assert stamps == [missed], f"skip must stamp the owed slot, got {stamps}"
+    assert _overdue_anchor([(13, 0), (21, 0)], merged, now) is None, "overdue must clear"
+    assert _next_dose([(13, 0), (21, 0)], merged, now) == _dt(21, 0), "next dose must stay at 21:00"
+    print("PASS: skip pressed after the lateness window closed clears overdue")
+
+
+def test_skip_discharges_whole_backlog_in_one_press():
+    """Two missed slots; one press must discharge both, not just the newest.
+
+    Clearing only the newest miss exposes the next-older one (the anchor is the
+    newest uncovered slot), so a single-slot discharge would leave the counter
+    running on a slot the user cannot reach either.
+    """
+    entry = _tod_entry()
+    now = _dt(13, 30)  # Aug 8 13:30
+    doses = [
+        _dt(13, 5, day_offset=-2),  # Aug 6 13:00 taken
+        _dt(21, 5, day_offset=-2),  # Aug 6 21:00 taken
+        _dt(13, 5),  # Aug 8 13:00 taken
+    ]  # both Aug 7 slots missed
+    oldest = _dt(13, 0, day_offset=-1)
+    newest = _dt(21, 0, day_offset=-1)
+
+    assert _overdue_anchor([(13, 0), (21, 0)], doses, now) == newest, "precondition: newest miss is the anchor"
+
+    stamps, merged = _apply_skip(entry, doses, [], now)
+    assert stamps == [oldest, newest], f"one press must discharge both owed slots, got {stamps}"
+    assert _overdue_anchor([(13, 0), (21, 0)], merged, now) is None, "no miss may resurface after the press"
+
+    # Discharging only the newest would leave the older one behind.
+    only_newest = [*doses, newest]
+    assert _overdue_anchor([(13, 0), (21, 0)], only_newest, now) == oldest, (
+        "partial discharge must expose the older miss (why backlog clearing is required)"
+    )
+    print("PASS: one press discharges the whole backlog (no resurfacing)")
+
+
+def test_preemptive_skip_still_stamps_now():
+    """Nothing owed → the press keeps its original meaning (skip the current slot)."""
+    entry = _tod_entry()
+    now = _dt(14, 0)  # Aug 8 14:00, today's 13:00 taken
+    doses = [
+        _dt(13, 5, day_offset=-2),
+        _dt(21, 5, day_offset=-2),
+        _dt(13, 5, day_offset=-1),
+        _dt(21, 5, day_offset=-1),
+        _dt(13, 5),  # today 13:00 taken on time
+    ]
+
+    assert _overdue_anchor([(13, 0), (21, 0)], doses, now) is None, "precondition: nothing overdue"
+
+    stamps, merged = _apply_skip(entry, doses, [], now)
+    assert stamps == [now], f"nothing owed must fall back to a stamp at now, got {stamps}"
+    assert _overdue_anchor([(13, 0), (21, 0)], merged, now) is None, "overdue must stay clear"
+    assert _next_dose([(13, 0), (21, 0)], merged, now) == _dt(21, 0), "pre-emptive stamp must not shift the schedule"
+    print("PASS: pre-emptive skip still stamps now (no schedule shift)")
+
+
+def test_regular_interval_has_no_slot_grid():
+    """Regular Interval has no slot grid — the caller falls back to a stamp at now."""
+    entry = _FakeEntry({"tracking_type": "regular_interval", "hours_between_doses": 8})
+    now = _dt(20, 0)
+    timestamps = [_dt(6, 0, day_offset=-1)]
+
+    assert uncovered_slot_times(entry, timestamps, now) == [], "Regular Interval must expose no slots"
+    assert skip_stamp_times(entry, timestamps, now) == [now], "fallback must be a stamp at now"
+    print("PASS: Regular Interval falls back to a stamp at now")
+
+
+def test_cyclic_skip_after_next_on_slot_clears_overdue():
+    """Cyclic (1 on / 1 off): the missed ON slot is stamped, not the press instant."""
+    entry = _FakeEntry(
+        {
+            "tracking_type": "cyclic",
+            "days_on": 1,
+            "days_off": 1,
+            "dose_time": "08:00",
+            "cycle_anchor_date": "2026-08-01",
+        },
+    )
+    now = _dt(9, 0, day_offset=-2)  # Aug 6 09:00 — an OFF day, two days after the miss
+    doses = [
+        _dt(8, 5, day_offset=-7),  # Aug 1 08:00 taken
+        _dt(8, 5, day_offset=-5),  # Aug 3 08:00 taken
+    ]  # Aug 5 08:00 (ON day) missed
+    missed = _dt(8, 0, day_offset=-3)  # Aug 5 08:00
+
+    assert uncovered_slot_times(entry, doses, now) == [missed], "the missed ON slot must be reported"
+    stamps, merged = _apply_skip(entry, doses, [], now)
+    assert stamps == [missed], f"skip must stamp the ON slot, got {stamps}"
+    assert uncovered_slot_times(entry, merged, now) == [], "no slot may remain owed after the press"
+    print("PASS: Cyclic skip stamps the missed ON slot and clears it")
+
+
 def main():
     print("=== Skip Dose verification ===")
     test_skip_clears_overdue_and_advances_next_dose()
@@ -272,7 +427,12 @@ def main():
     test_take_dose_credits_adherence_contrast()
     test_pk_and_stock_untouched_by_skip()
     test_as_needed_no_skip_button()
-    print("\nALL 5 TESTS PASSED")
+    test_skip_after_lateness_window_closed_clears_overdue()
+    test_skip_discharges_whole_backlog_in_one_press()
+    test_preemptive_skip_still_stamps_now()
+    test_regular_interval_has_no_slot_grid()
+    test_cyclic_skip_after_next_on_slot_clears_overdue()
+    print("\nALL 10 TESTS PASSED")
 
 
 if __name__ == "__main__":

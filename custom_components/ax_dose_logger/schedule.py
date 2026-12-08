@@ -13,7 +13,14 @@ from datetime import date, datetime, time, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 
-from .const import TRACKING_REGULAR_INTERVAL, TRACKING_TIME_OF_DAY, get_dose_times, parse_dose_time
+from .const import (
+    TRACKING_CYCLIC,
+    TRACKING_REGULAR_INTERVAL,
+    TRACKING_TIME_OF_DAY,
+    get_dose_times,
+    get_pills_per_slot,
+    parse_dose_time,
+)
 from .sliding_window import is_on_day
 
 # Lateness-window modes for :func:`compute_slot_assignments`.
@@ -424,3 +431,124 @@ def _assign_doses_to_slots(  # noqa: PLR0913 - mirrors compute_slot_assignments'
         )
 
     return assignments
+
+
+def time_of_day_early_grace(parsed_times: list[tuple[int, int]]) -> timedelta:
+    """Return the Time of Day early-dose tolerance (a dose this early still counts).
+
+    Half the smallest gap between consecutive dose times, floored at 30
+    minutes: 13:00 + 21:00 gives an 8 h gap and therefore a 4 h tolerance.
+
+    Extracted so the Overdue sensor and the Skip Dose writer derive the same
+    tolerance from one place.  A divergence here would let a dose discharge a
+    slot for one consumer but not the other — the class of bug that produced
+    the unacknowledgeable overdue anchor.
+
+    Args:
+        parsed_times: Sorted ``[(hour, minute), ...]`` from :func:`get_dose_times`.
+
+    Returns:
+        The tolerance as a :class:`datetime.timedelta`.
+    """
+    min_gap_minutes = 24 * 60
+    for i in range(len(parsed_times)):
+        for j in range(i + 1, len(parsed_times)):
+            gap = (parsed_times[j][0] * 60 + parsed_times[j][1]) - (parsed_times[i][0] * 60 + parsed_times[i][1])
+            min_gap_minutes = min(min_gap_minutes, gap)
+    return timedelta(minutes=max(30, min_gap_minutes // 2))
+
+
+def uncovered_slot_times(
+    entry: ConfigEntry,
+    timestamps: list,
+    now,
+    *,
+    tracking_type: str | None = None,
+) -> list:
+    """Return every scheduled slot at or before ``now`` that nothing discharges.
+
+    This is the single definition of *which scheduled doses are still owed*,
+    shared by the Overdue sensor (which reports the newest one) and Skip Dose
+    (which discharges them).  Before it existed the two disagreed: Overdue
+    selected the newest uncovered slot on the slot timeline, while Skip stamped
+    ``dt_util.now()`` into the discharge list.  A press always lands inside some
+    slot's window, so when that slot was already covered by a real dose the
+    stamp was discarded by the greedy pointer — leaving a missed slot whose
+    lateness window had closed permanently unacknowledgeable while the alarm
+    kept counting up.
+
+    Time of Day and Cyclic have slot grids.  Regular Interval has none (overdue
+    there is a chained deadline derived from the last dose, which a single
+    timestamp discharges directly) and As Needed has no schedule at all — both
+    return an empty list, and callers fall back to stamping ``now``.
+
+    Args:
+        entry: The config entry (schedule config + ``pills_per_slot``).
+        timestamps: Dose datetimes merged with already-skipped slots, in the
+            same merged form the Overdue sensor computes.
+        now: Tz-aware "current" time.
+        tracking_type: Override for the entry's own tracking type.
+
+    Returns:
+        Chronologically sorted slot datetimes, oldest first.  Empty when
+        nothing is owed, when the timeline has no uncovered past slot, or when
+        the tracking type has no slot grid.
+    """
+    if tracking_type is None:
+        tracking_type = entry.data.get("tracking_type")
+
+    if tracking_type == TRACKING_TIME_OF_DAY:
+        parsed_times = get_dose_times(entry)
+        if not parsed_times:
+            return []
+        assignments = compute_slot_assignments(
+            parsed_times,
+            timestamps,
+            now,
+            lookback_days=2,
+            future_days=0,
+            early_grace=time_of_day_early_grace(parsed_times),
+            lateness_mode=LATENESS_UNTIL_NEXT_SLOT,
+            pills_per_slot=get_pills_per_slot(entry),
+        )
+    elif tracking_type == TRACKING_CYCLIC:
+        days_on = int(entry.options.get("days_on", entry.data.get("days_on", 5)))
+        days_off = int(entry.options.get("days_off", entry.data.get("days_off", 2)))
+        assignments = compute_cyclic_slot_assignments(
+            entry,
+            timestamps,
+            now,
+            # A full cycle back, so nothing inside the running cycle is lost
+            # however long the cycle is.
+            lookback_days=max(1, days_on + days_off),
+            future_days=0,
+            pills_per_slot=get_pills_per_slot(entry),
+        )
+    else:
+        return []
+
+    return [a.slot_time for a in assignments if a.slot_time <= now and not a.covered]
+
+
+def skip_stamp_times(entry: ConfigEntry, timestamps: list, now, *, tracking_type: str | None = None) -> list:
+    """Return the timestamps Skip Dose should append to ``skipped_slots``.
+
+    Discharging the *owed slots* rather than the press instant is what makes the
+    acknowledgement independent of when the button is pressed, and it clears the
+    whole backlog in one press — clearing only the newest miss would simply
+    expose the next-older one and leave the counter running.
+
+    With nothing owed (or no slot grid), it falls back to a stamp at ``now``,
+    which preserves the pre-existing semantics of skipping the slot the press
+    currently falls in — the pre-emptive "I am not taking the next one" case.
+
+    Args:
+        entry: The config entry.
+        timestamps: Dose datetimes merged with already-skipped slots.
+        now: Tz-aware "current" time.
+        tracking_type: Override for the entry's own tracking type.
+
+    Returns:
+        The datetimes to append to ``skipped_slots`` (never empty).
+    """
+    return uncovered_slot_times(entry, timestamps, now, tracking_type=tracking_type) or [now]

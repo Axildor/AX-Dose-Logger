@@ -32,6 +32,7 @@ from .retention import (
     retention_cutoff,
     retention_cutoff_date,
 )
+from .schedule import skip_stamp_times
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -479,14 +480,34 @@ class AxDoseLoggerCoordinator(DataUpdateCoordinator[AxDoseLoggerCoordinatorData]
         patient on a prescriber-directed skip presses both Skip Dose
         (this method) AND Mark Last Adherence Taken (async_adherence_override)
         — two intentional actions for a deliberate decision.
+
+        The stamps are the *owed slots* (:func:`schedule.skip_stamp_times`),
+        not ``now``.  A press always lands inside some slot's window, so
+        stamping the press instant meant that when that window was already
+        covered by a real dose the stamp was discarded by the greedy
+        assignment — a missed slot whose lateness window had closed could then
+        never be acknowledged and the alarm counted up indefinitely. Stamping
+        the owed slots also discharges a backlog in one press: clearing only the
+        newest miss would expose the next-older one. With nothing owed the
+        helper falls back to a stamp at ``now`` (pre-emptive skip).
         """
         now = dt_util.now()
-        self.data.skipped_slots.append(now)
+        discharged = skip_stamp_times(
+            self._entry,
+            [dose[0] for dose in self.data.dose_history] + list(self.data.skipped_slots),
+            now,
+        )
+        self.data.skipped_slots.extend(discharged)
+        self.data.skipped_slots.sort()
         self._save_skipped()
 
         self.hass.bus.async_fire(
             "ax_dose_logger_dose_skipped",
-            {"entry_id": self._entry.entry_id, "timestamp": now.isoformat()},
+            {
+                "entry_id": self._entry.entry_id,
+                "timestamp": now.isoformat(),
+                "slots": [slot.isoformat() for slot in discharged],
+            },
         )
 
         self._push_update()

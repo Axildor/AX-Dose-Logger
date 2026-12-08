@@ -259,7 +259,7 @@ Key entities and their attributes for template references:
   - `limit_24h` — 24h strength limit already exceeded, or the next dose would push over it
   - `ok` — As-Needed medication, available to take
 - `next_dose_at`: next scheduled slot (ISO datetime; `null` for As-Needed)
-- `overdue_since`: when the missed slot began (ISO datetime; `null` when not overdue). For Cyclic schedules this scans back a **full cycle**, so a missed ON day stays reported after midnight and on the following OFF days until it is taken or skipped.
+- `overdue_since`: when the most recent missed slot began (ISO datetime; `null` when not overdue). The sensor reports the *newest* still-owed slot, so the value counts up from that slot and is capped by the lookback window rather than growing without bound. For Cyclic schedules this scans back a **full cycle**, so a missed ON day stays reported after midnight and on the following OFF days until it is taken or skipped. If something was missed more than a week ago, press **Skip Dose** — one press discharges every owed slot.
 - `grace_minutes`: configured on-time window
 - `safe_count`: pills safe to take right now (mirrors the Pills Safe to Take sensor)
 - `amount_24h` / `daily_limit`: 24h strength sum and configured cap
@@ -355,7 +355,7 @@ Each medication and drink shows up as a **Device** in Home Assistant. Replace `i
 | Undo Dose | `button.ibuprofen_undo_dose` | Revert the most recent dose across all sensors and PK model |
 | Reset Adherence % | `button.ibuprofen_reset_adherence` | Clear adherence percentage history only — does NOT affect Amount in Body, dose count, or any other sensor |
 | Mark Last Adherence Taken | `button.ibuprofen_mark_last_adherence_taken` | Mark the most recent missed dose slot as taken for adherence calculation only — does NOT add a dose to the PK model or dose count |
-| Skip Dose | `button.ibuprofen_skip_dose` | Skip the current missed scheduled dose slot — clears overdue + advances next-dose without logging a dose. PK, inventory, totals, and last dose untouched; adherence stays penalized |
+| Skip Dose | `button.ibuprofen_skip_dose` | Discharge every still-owed scheduled dose slot (not just the newest) — clears overdue + advances next-dose without logging a dose. Works regardless of when it is pressed, including after the missed slot's lateness window has closed. PK, inventory, totals, and last dose untouched; adherence stays penalized |
 
 ### Numbers
 
@@ -380,7 +380,7 @@ AX Dose Logger fires events on the Home Assistant event bus that you can use in 
 | `ax_dose_logger_dose_taken` | Any Take button is pressed | `medication_name`, `timestamp` |
 | `ax_dose_logger_dose_undone` | Any Undo button is pressed | `medication_name` |
 | `ax_dose_logger_adherence_override` | Mark Last Adherence Taken button is pressed | `entity_id` |
-| `ax_dose_logger_dose_skipped` | Skip Dose button is pressed | `entry_id`, `timestamp` |
+| `ax_dose_logger_dose_skipped` | Skip Dose button is pressed | `entry_id`, `timestamp`, `slots` (ISO datetimes actually discharged; empty when nothing was owed and the press merely stamped the current slot) |
 | `ax_dose_logger_drink_taken` | Any Log Drink button is pressed | `entry_id`, `drink_type`, `dose_strength`, `drink_name` |
 
 ### Automation Examples
