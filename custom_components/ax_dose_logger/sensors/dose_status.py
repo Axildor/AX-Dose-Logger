@@ -50,10 +50,11 @@ from ..const import (
 from ..entity import AxDoseLoggerSensorEntity
 from ..schedule import (
     LATENESS_UNTIL_NEXT_SLOT,
-    compute_cyclic_slot_assignments,
     compute_slot_assignments,
+    current_slot_overdue_since,
     get_next_cyclic_dose_time,
     get_next_dose_time,
+    time_of_day_early_grace,
 )
 from ..sliding_window import compute_safe_to_take, is_on_day
 
@@ -329,39 +330,13 @@ class PillDoseStatusSensor(AxDoseLoggerSensorEntity, RestoreSensor):
         return None
 
     def _compute_overdue_time_of_day(self, entry, now, timestamps):
-        """Latest uncovered slot at or before now (parity with overdue.py)."""
-        parsed_times = get_dose_times(entry)
-        if not parsed_times:
-            return None
+        """The slot currently owed (parity with overdue.py).
 
-        min_gap_minutes = 24 * 60
-        for i in range(len(parsed_times)):
-            for j in range(i + 1, len(parsed_times)):
-                gap = (parsed_times[j][0] * 60 + parsed_times[j][1]) - (parsed_times[i][0] * 60 + parsed_times[i][1])
-                min_gap_minutes = min(min_gap_minutes, gap)
-        early_grace = timedelta(minutes=max(30, min_gap_minutes // 2))
-
-        assignments = compute_slot_assignments(
-            parsed_times,
-            timestamps,
-            now,
-            lookback_days=2,
-            future_days=0,
-            early_grace=early_grace,
-            lateness_mode=LATENESS_UNTIL_NEXT_SLOT,
-            # Parity with overdue.py: without this the enum and the overdue
-            # sensor disagree for pills_per_slot > 1 (an uncovered second pill
-            # in the slot read as covered here).
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-
-        overdue_since = None
-        for a in assignments:
-            if a.slot_time > now:
-                break
-            if not a.covered:
-                overdue_since = a.slot_time
-        return overdue_since
+        Only the most recent reached slot counts: the obligation moves forward
+        when the next slot arrives, so an old miss never reports as a growing
+        "you are a day late" (see :func:`schedule.current_slot_overdue_since`).
+        """
+        return current_slot_overdue_since(entry, timestamps, now, tracking_type=TRACKING_TIME_OF_DAY)
 
     def _compute_overdue_regular_interval(self, entry, now, timestamps):
         """Most recently *reached* chained deadline (parity with overdue.py)."""
@@ -380,32 +355,13 @@ class PillDoseStatusSensor(AxDoseLoggerSensorEntity, RestoreSensor):
         return anchor + n * interval
 
     def _compute_overdue_cyclic(self, entry, now, timestamps):
-        """Latest uncovered ON-day slot, or None (parity with overdue.py).
+        """The ON slot currently owed, or None (parity with overdue.py).
 
-        Uses the shared Cyclic slot-assignment model so a miss survives
-        midnight into an OFF day and a catch-up dose taken on that OFF day
-        clears it.  Previously this only inspected today, so the enum fell
-        back to not_due at 00:00 while the user was in fact still behind.
+        Uses the shared Cyclic slot model so a miss survives midnight into an
+        OFF day and a catch-up dose taken on that OFF day clears it; the
+        obligation moves forward when the next ON slot arrives.
         """
-        days_on = int(entry.options.get("days_on", entry.data.get("days_on", 5)))
-        days_off = int(entry.options.get("days_off", entry.data.get("days_off", 2)))
-
-        assignments = compute_cyclic_slot_assignments(
-            entry,
-            timestamps,
-            now,
-            lookback_days=max(1, days_on + days_off),
-            future_days=0,
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-
-        overdue_since = None
-        for a in assignments:
-            if a.slot_time > now:
-                break
-            if not a.covered:
-                overdue_since = a.slot_time
-        return overdue_since
+        return current_slot_overdue_since(entry, timestamps, now, tracking_type=TRACKING_CYCLIC)
 
     def _compute_slot_remaining(self, entry, now, schedule_timestamps, pills_per_slot):
         """Pills still owed in the current (most recently reached) slot.
@@ -424,14 +380,7 @@ class PillDoseStatusSensor(AxDoseLoggerSensorEntity, RestoreSensor):
             parsed_times = get_dose_times(entry)
             if not parsed_times:
                 return None
-            min_gap_minutes = 24 * 60
-            for i in range(len(parsed_times)):
-                for j in range(i + 1, len(parsed_times)):
-                    gap = (parsed_times[j][0] * 60 + parsed_times[j][1]) - (
-                        parsed_times[i][0] * 60 + parsed_times[i][1]
-                    )
-                    min_gap_minutes = min(min_gap_minutes, gap)
-            early_grace = timedelta(minutes=max(30, min_gap_minutes // 2))
+            early_grace = time_of_day_early_grace(parsed_times)
             assignments = compute_slot_assignments(
                 parsed_times,
                 schedule_timestamps,
