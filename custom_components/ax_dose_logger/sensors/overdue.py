@@ -16,19 +16,9 @@ from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, Se
 from homeassistant.const import UnitOfTime
 from homeassistant.core import callback
 
-from ..const import (
-    TRACKING_CYCLIC,
-    TRACKING_REGULAR_INTERVAL,
-    TRACKING_TIME_OF_DAY,
-    get_dose_times,
-    get_pills_per_slot,
-)
+from ..const import TRACKING_CYCLIC, TRACKING_REGULAR_INTERVAL, TRACKING_TIME_OF_DAY
 from ..entity import AxDoseLoggerSensorEntity
-from ..schedule import (
-    LATENESS_UNTIL_NEXT_SLOT,
-    compute_cyclic_slot_assignments,
-    compute_slot_assignments,
-)
+from ..schedule import uncovered_slot_times
 
 
 class PillOverdueSensor(AxDoseLoggerSensorEntity, RestoreSensor):
@@ -131,49 +121,18 @@ class PillOverdueSensor(AxDoseLoggerSensorEntity, RestoreSensor):
     def _compute_overdue_time_of_day(self, entry, now, timestamps):
         """Return the most recent missed slot time, or None if all covered.
 
-        Uses the shared greedy slot-assignment model (see
-        :func:`compute_slot_assignments`) so a dose taken late for slot A
-        but before the next slot B is assigned to A (clearing its
-        overdue), not stolen by B.  The timeline spans 2 days back so a
-        missed slot from yesterday keeps counting across midnight instead
-        of resetting at 00:01.
-
-        ``early_grace`` is ``max(30, min_gap // 2)`` minutes — a dose this
-        far before its slot still covers it (genuine early dose).
-        Lateness extends until the next scheduled slot, so any dose
-        between two slots is the late dose for the earlier one.
+        The slot timeline, its greedy assignment and its ``early_grace``
+        (``max(30, min_gap // 2)`` minutes) all come from the shared
+        :func:`schedule.uncovered_slot_times`, which Skip Dose also uses to decide
+        what a press discharges — one definition of "still owed", so the alarm and
+        its acknowledgement can never disagree about which slot is open.  A dose
+        taken late for slot A but before slot B is assigned to A (clearing its
+        overdue), not stolen by B; the timeline spans 2 days back so a missed slot
+        from yesterday keeps counting across midnight instead of resetting at
+        00:01; lateness extends until the next scheduled slot.
         """
-        parsed_times = get_dose_times(entry)
-        if not parsed_times:
-            return None
-
-        min_gap_minutes = 24 * 60
-        for i in range(len(parsed_times)):
-            for j in range(i + 1, len(parsed_times)):
-                gap = (parsed_times[j][0] * 60 + parsed_times[j][1]) - (parsed_times[i][0] * 60 + parsed_times[i][1])
-                min_gap_minutes = min(min_gap_minutes, gap)
-        early_grace = timedelta(minutes=max(30, min_gap_minutes // 2))
-
-        assignments = compute_slot_assignments(
-            parsed_times,
-            timestamps,
-            now,
-            lookback_days=2,
-            future_days=0,
-            early_grace=early_grace,
-            lateness_mode=LATENESS_UNTIL_NEXT_SLOT,
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-
-        # Latest uncovered slot at or before now → overdue anchor.
-        # Slots strictly after now are future and cannot be overdue yet.
-        overdue_since = None
-        for a in assignments:
-            if a.slot_time > now:
-                break
-            if not a.covered:
-                overdue_since = a.slot_time
-        return overdue_since
+        uncovered = uncovered_slot_times(entry, timestamps, now, tracking_type=TRACKING_TIME_OF_DAY)
+        return uncovered[-1] if uncovered else None
 
     # ── Regular Interval ────────────────────────────────────────────────
 
@@ -237,26 +196,5 @@ class PillOverdueSensor(AxDoseLoggerSensorEntity, RestoreSensor):
 
         OFF days themselves can never be overdue: they contribute no slots.
         """
-        days_on = int(entry.options.get("days_on", entry.data.get("days_on", 5)))
-        days_off = int(entry.options.get("days_off", entry.data.get("days_off", 2)))
-
-        assignments = compute_cyclic_slot_assignments(
-            entry,
-            timestamps,
-            now,
-            # A full cycle back, so nothing inside the running cycle is lost
-            # however long the cycle is.
-            lookback_days=max(1, days_on + days_off),
-            future_days=0,
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-
-        # Latest uncovered slot at or before now → overdue anchor.  Future
-        # ON slots cannot be overdue yet.
-        overdue_since = None
-        for a in assignments:
-            if a.slot_time > now:
-                break
-            if not a.covered:
-                overdue_since = a.slot_time
-        return overdue_since
+        uncovered = uncovered_slot_times(entry, timestamps, now, tracking_type=TRACKING_CYCLIC)
+        return uncovered[-1] if uncovered else None
