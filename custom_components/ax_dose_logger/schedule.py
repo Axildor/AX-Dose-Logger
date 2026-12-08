@@ -458,6 +458,52 @@ def time_of_day_early_grace(parsed_times: list[tuple[int, int]]) -> timedelta:
     return timedelta(minutes=max(30, min_gap_minutes // 2))
 
 
+def _slot_assignments(entry: ConfigEntry, timestamps: list, now, tracking_type: str) -> list[SlotAssignment]:
+    """Build the slot timeline and greedy assignment for a slot-based tracking type.
+
+    Returns an empty list for tracking types that have no slot grid (Regular
+    Interval, As Needed), so callers can treat "no grid" and "nothing owed"
+    identically.
+
+    Args:
+        entry: The config entry (schedule config + ``pills_per_slot``).
+        timestamps: Dose datetimes merged with already-skipped slots.
+        now: Tz-aware "current" time.
+        tracking_type: Resolved tracking type to build for.
+
+    Returns:
+        Chronologically ordered :class:`SlotAssignment` records.
+    """
+    if tracking_type == TRACKING_TIME_OF_DAY:
+        parsed_times = get_dose_times(entry)
+        if not parsed_times:
+            return []
+        return compute_slot_assignments(
+            parsed_times,
+            timestamps,
+            now,
+            lookback_days=2,
+            future_days=0,
+            early_grace=time_of_day_early_grace(parsed_times),
+            lateness_mode=LATENESS_UNTIL_NEXT_SLOT,
+            pills_per_slot=get_pills_per_slot(entry),
+        )
+    if tracking_type == TRACKING_CYCLIC:
+        days_on = int(entry.options.get("days_on", entry.data.get("days_on", 5)))
+        days_off = int(entry.options.get("days_off", entry.data.get("days_off", 2)))
+        return compute_cyclic_slot_assignments(
+            entry,
+            timestamps,
+            now,
+            # A full cycle back, so nothing inside the running cycle is lost
+            # however long the cycle is.
+            lookback_days=max(1, days_on + days_off),
+            future_days=0,
+            pills_per_slot=get_pills_per_slot(entry),
+        )
+    return []
+
+
 def uncovered_slot_times(
     entry: ConfigEntry,
     timestamps: list,
@@ -497,36 +543,7 @@ def uncovered_slot_times(
     if tracking_type is None:
         tracking_type = entry.data.get("tracking_type")
 
-    if tracking_type == TRACKING_TIME_OF_DAY:
-        parsed_times = get_dose_times(entry)
-        if not parsed_times:
-            return []
-        assignments = compute_slot_assignments(
-            parsed_times,
-            timestamps,
-            now,
-            lookback_days=2,
-            future_days=0,
-            early_grace=time_of_day_early_grace(parsed_times),
-            lateness_mode=LATENESS_UNTIL_NEXT_SLOT,
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-    elif tracking_type == TRACKING_CYCLIC:
-        days_on = int(entry.options.get("days_on", entry.data.get("days_on", 5)))
-        days_off = int(entry.options.get("days_off", entry.data.get("days_off", 2)))
-        assignments = compute_cyclic_slot_assignments(
-            entry,
-            timestamps,
-            now,
-            # A full cycle back, so nothing inside the running cycle is lost
-            # however long the cycle is.
-            lookback_days=max(1, days_on + days_off),
-            future_days=0,
-            pills_per_slot=get_pills_per_slot(entry),
-        )
-    else:
-        return []
-
+    assignments = _slot_assignments(entry, timestamps, now, tracking_type)
     return [a.slot_time for a in assignments if a.slot_time <= now and not a.covered]
 
 
@@ -552,3 +569,47 @@ def skip_stamp_times(entry: ConfigEntry, timestamps: list, now, *, tracking_type
         The datetimes to append to ``skipped_slots`` (never empty).
     """
     return uncovered_slot_times(entry, timestamps, now, tracking_type=tracking_type) or [now]
+
+
+def current_slot_overdue_since(
+    entry: ConfigEntry,
+    timestamps: list,
+    now,
+    *,
+    tracking_type: str | None = None,
+) -> datetime | None:
+    """Return the slot the patient currently owes, or ``None`` if they owe nothing.
+
+    The obligation **moves forward**.  A missed slot is overdue from its own
+    time until the next scheduled slot arrives; from that moment the question is
+    about the new slot, not the old one.  Reporting an old slot past its
+    successor told the patient they were 24+ hours late for a dose they can no
+    longer take on time — which reads as "double up to clear it".  That is the
+    wrong instruction for a missed dose, and it is not what "overdue" means.
+
+    Regular Interval has always worked this way (the chained-deadline re-anchor
+    added 2026-08-27); this brings Time of Day and Cyclic onto the same rule.
+
+    Misses are not forgotten by this: adherence still counts every uncovered
+    slot, ``uncovered_slot_times`` still lists them, and Skip Dose still
+    discharges them.
+
+    Args:
+        entry: The config entry (schedule config + ``pills_per_slot``).
+        timestamps: Dose datetimes merged with already-skipped slots.
+        now: Tz-aware "current" time.
+        tracking_type: Override for the entry's own tracking type.
+
+    Returns:
+        The most recent slot at or before ``now`` if nothing covers it, else
+        ``None`` (also ``None`` when no slot has been reached yet, or when the
+        tracking type has no slot grid).
+    """
+    if tracking_type is None:
+        tracking_type = entry.data.get("tracking_type")
+
+    passed = [a for a in _slot_assignments(entry, timestamps, now, tracking_type) if a.slot_time <= now]
+    if not passed:
+        return None
+    newest = passed[-1]
+    return None if newest.covered else newest.slot_time
